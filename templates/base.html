@@ -16,6 +16,7 @@
   <a href="{{ url_for('students') }}">Students</a>
   <a href="{{ url_for('faculty_list') }}">Faculty</a>
   <a href="{{ url_for('fsr_list') }}">FSRs</a>
+  {% if my_students_url %}<a href="{{ my_students_url }}">My students</a>{% endif %}
   <a href="{{ url_for('milestones_table') }}">Milestones</a>
   <a href="{{ url_for('funding_report') }}">Funding</a>
   {% if approval_role %}<a href="{{ url_for('approvals') }}">Approvals{% if approvals_waiting %} <span class="count">{{ approvals_waiting }}</span>{% endif %}</a>

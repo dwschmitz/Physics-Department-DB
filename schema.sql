@@ -187,5 +187,7 @@ CREATE TABLE IF NOT EXISTS users (
     full_name      TEXT,                 -- shown on approvals (needed for approver and chair)
     email          TEXT,                 -- where approval notices go (needed for approver and chair; faculty and FSR
                                          -- logins use the email on their faculty / FSR record instead)
+    cnet           TEXT,                 -- CNET ID, lowercase: who this account is when signing in with SSO. (A faculty or
+                                         -- FSR login's username IS its CNET, so they leave this empty.)
     CHECK ((role = 'faculty') = (faculty_id IS NOT NULL) AND (role = 'fsr') = (fsr_id IS NOT NULL))
 );

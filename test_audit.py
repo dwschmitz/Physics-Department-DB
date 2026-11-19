@@ -93,7 +93,7 @@ class TriggerTests(unittest.TestCase):
         pw = [r for r in log(conn, entity="users") if r["action"] == "update"][0]
         self.assertEqual(json.loads(pw["new_values"])["password_hash_changed"], 1)                     # noted, not copied
         self.assertEqual(json.loads(pw["new_values"])["must_change"], 1)
-        self.assertEqual(sorted(json.loads(pw["new_values"])), ["email", "faculty_id", "fsr_id", "full_name", "id", "must_change", "password_hash_changed", "role", "username"])
+        self.assertEqual(sorted(json.loads(pw["new_values"])), ["cnet", "email", "faculty_id", "fsr_id", "full_name", "id", "must_change", "password_hash_changed", "role", "username"])
         self.assertEqual(len(log(conn, entity="signatures")), 2)                                       # the image change is recorded
 
     def test_deleting_a_student_logs_the_records_that_went_with_them(self):

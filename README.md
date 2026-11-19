@@ -197,6 +197,27 @@ person's password and role (for example, to regain admin access if no admin can 
   it; click again to reverse. Filters stay in place, and blank values always sort to the bottom.
 - **Prev / Next on a student's page** step through students in the order of the Students list you last looked at
   (same filters and sort), with "n of N" shown; **All students** returns to that same view.
+- **Single sign-on (SSO) with the university's Okta** (off by default; switched on with `PHYSDB_SSO=1`). The web server in front
+  of the app (Shibboleth or similar) does the Okta sign-in, including two-factor, and the app only learns the signed-in CNET.
+  How it works:
+  * Only the address `/sso` is protected by the university sign-in. After a successful sign-in the web server passes the CNET in
+    a header (default `X-Remote-User`, change with `PHYSDB_SSO_HEADER`; `name@uchicago.edu` is accepted too, the domain is set by
+    `PHYSDB_SSO_DOMAIN`) and forwards the request to the app. The app looks the CNET up and signs that account in.
+  * The header is believed **only** for requests that come straight from the proxy: `PHYSDB_SSO_PROXY_ADDRS` (default
+    `127.0.0.1,::1`; a comma-separated list of the proxy's addresses). Optionally the proxy also adds a secret header
+    (`PHYSDB_SSO_SECRET`, sent as `X-SSO-Secret` or the name in `PHYSDB_SSO_SECRET_HEADER`) that the app checks. The proxy must
+    delete any identity header a visitor sends on every other address, and the app must not be reachable except through the proxy.
+  * Signing in through SSO does not create access. A CNET with no account here gets a "no account for that CNET" page (and a line
+    in the audit log); an administrator adds the account first. Faculty and FSR logins already use the CNET as their username.
+  * **Accounts and CNETs.** Every staff account (viewer, editor, administrator, approver, chair) can be given a **CNET** on the
+    Accounts page. With SSO on, the temporary password may be left blank for someone who will only use SSO. One CNET is one account.
+    A person who is also in the Faculty (or FSR) list with the same CNET automatically gets a **My students** page as well, so the
+    chair, who is also a faculty member, has one sign-in with both the chair's pages and their own advisees. (If that person
+    already has a separate faculty login, delete it first and give the staff account their CNET.)
+  * Once SSO is on, passwords work only for administrators and the chair, as an emergency way in if Okta is down. Everyone
+    else must use the **Sign in with your CNET** button. Someone signed in through SSO is never asked to choose a new password.
+  * Signing out ends the session in this app; set `PHYSDB_SSO_LOGOUT_URL` (an `https://` address from IT) to also end the university
+    sign-in, otherwise the person may still be signed in to Okta.
 - Login is required for every page; forms are CSRF-protected; deletes ask for confirmation.
 - `webapp.py run` is Flask's development server. For real use serve it to other machines with a
   production server behind HTTPS, e.g. `gunicorn 'webapp:create_app()'` behind your department's

@@ -176,6 +176,7 @@ def connect(path=DB_PATH, actor="command line"):
     _drop_program_column(conn)
     _add_funding_notes(conn)
     _add_funding_course_code(conn)
+    _add_user_cnet(conn)
     _add_student_citizenship(conn)
     _migrate_matriculation(conn)
     _add_student_cnet(conn)
@@ -304,6 +305,13 @@ def _add_funding_notes(conn):
     if "notes" not in {r[1] for r in conn.execute("PRAGMA table_info(funding)")}:
         conn.execute("ALTER TABLE funding ADD COLUMN notes TEXT")
         conn.commit()
+
+
+def _add_user_cnet(conn):
+    if "cnet" not in {r[1] for r in conn.execute("PRAGMA table_info(users)")}:
+        conn.execute("ALTER TABLE users ADD COLUMN cnet TEXT")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_cnet ON users(cnet) WHERE cnet IS NOT NULL")
+    conn.commit()
 
 
 def _add_funding_course_code(conn):

@@ -2934,6 +2934,182 @@ class WebTests(unittest.TestCase):
         ed.post("/students/1/funding/1/edit", data=dict(kind="RA", term_year="2026", term_season="Autumn", course_code="PHYS 13100", csrf_token=t))
         self.assertNotIn("PHYS 13100", ed.get("/students/1").get_data(as_text=True))
 
+    # ---- single sign-on -----------------------------------------------------------
+    def sso_env(self, **extra):
+        from unittest import mock
+        env = {"PHYSDB_SSO": "1", **extra}
+        patcher = mock.patch.dict(os.environ, env); patcher.start(); self.addCleanup(patcher.stop)
+
+    def sso_visit(self, cnet=None, header="X-Remote-User", addr="127.0.0.1", extra=None, client=None):
+        c = client or self.app.test_client()
+        headers = {header: cnet} if cnet is not None else {}
+        headers.update(extra or {})
+        return c, c.get("/sso", headers=headers, environ_overrides={"REMOTE_ADDR": addr})
+
+    def set_cnet(self, username, cnet):
+        conn = physdb.connect(self.app.config["DB_PATH"])
+        conn.execute("UPDATE users SET cnet = ? WHERE username = ?", (cnet, username)); conn.commit(); conn.close()
+
+    def test_sso_is_off_unless_switched_on(self):
+        self.set_cnet("ed", "edcnet")
+        self.assertEqual(self.sso_visit("edcnet")[1].status_code, 404)
+        self.assertNotIn("single sign-on", self.app.test_client().get("/login").get_data(as_text=True))
+
+    def test_sso_signs_in_the_account_with_that_cnet(self):
+        self.sso_env()
+        self.set_cnet("ed", "edcnet"); self.set_cnet("vw", "vwcnet")
+        self.assertIn("single sign-on", self.app.test_client().get("/login").get_data(as_text=True))
+        c, r = self.sso_visit("edcnet")
+        self.assertEqual((r.status_code, r.headers["Location"]), (302, "/students"))
+        self.assertEqual(c.get("/students").status_code, 200)
+        self.assertIn(">ed<", c.get("/students").get_data(as_text=True))
+        for typed in ("EDCNET", "  edcnet ", "edcnet@uchicago.edu", "EdCnet@UChicago.edu"):    # the usual ways a proxy passes it
+            c, r = self.sso_visit(typed)
+            self.assertEqual(r.status_code, 302, typed); self.assertEqual(c.get("/students").status_code, 200, typed)
+        self.assertEqual(self.sso_visit("vwcnet")[0].get("/faculty").status_code, 200)             # keeps their own role
+        c, r = self.sso_visit("edcnet")
+        self.assertEqual(c.post("/students/new", data={"csrf_token": "x"}).status_code, 400)       # CSRF still applies
+        self.assertIn("Signed in (SSO)", self.client("ad").get("/audit").get_data(as_text=True))
+        # the page asked for before signing in is honoured, but only a path on this site
+        c = self.app.test_client()
+        r = c.get("/sso?next=/faculty", headers={"X-Remote-User": "edcnet"}); self.assertEqual(r.headers["Location"], "/faculty")
+        r = c.get("/sso?next=//evil.example", headers={"X-Remote-User": "edcnet"}); self.assertEqual(r.headers["Location"], "/students")
+
+    def test_sso_refuses_unknown_and_unusable_identities(self):
+        self.sso_env()
+        self.set_cnet("ed", "edcnet")
+        c, r = self.sso_visit("nobody")
+        self.assertEqual(r.status_code, 403); self.assertIn("no account for that CNET", r.get_data(as_text=True))
+        self.assertEqual(c.get("/students").status_code, 302)                                      # not signed in
+        for bad, why in ((None, "did not tell"), ("", "did not tell"), ("edcnet@gmail.com", "expected university domain"),
+                         ("ed cnet", "can't use"), ("<b>", "can't use")):
+            c, r = self.sso_visit(bad)
+            self.assertEqual(r.status_code, 302, bad); self.assertEqual(r.headers["Location"], "/login")
+            self.assertIn(why, c.get("/login").get_data(as_text=True).replace("&#39;", "'"))
+            self.assertEqual(c.get("/students").status_code, 302)
+        log = self.client("ad").get("/audit").get_data(as_text=True)
+        self.assertIn("SSO sign-in for &#39;nobody&#39; refused: no account has this CNET", log)
+
+    def test_sso_trusts_the_header_only_from_the_proxy(self):
+        self.sso_env()
+        self.set_cnet("ed", "edcnet")
+        c, r = self.sso_visit("edcnet", addr="10.1.2.3")                                          # not the proxy
+        self.assertEqual(r.status_code, 403); self.assertEqual(c.get("/students").status_code, 302)
+        self.assertIn("did not come from the trusted proxy", self.client("ad").get("/audit").get_data(as_text=True))
+        # the header means nothing anywhere but /sso
+        c = self.app.test_client()
+        self.assertEqual(c.get("/students", headers={"X-Remote-User": "edcnet"}).status_code, 302)
+        # a different header name and proxy address can be configured
+        self.sso_env(PHYSDB_SSO_HEADER="REMOTE_USER", PHYSDB_SSO_PROXY_ADDRS="10.1.2.3, 10.9.9.9")
+        self.assertEqual(self.sso_visit("edcnet", header="REMOTE_USER", addr="10.9.9.9")[1].status_code, 302)
+        self.assertEqual(self.sso_visit("edcnet", header="X-Remote-User", addr="10.9.9.9")[1].status_code, 302)   # no identity found
+        self.assertEqual(self.sso_visit("edcnet", header="REMOTE_USER", addr="127.0.0.1")[1].status_code, 403)
+
+    def test_sso_shared_secret(self):
+        self.sso_env(PHYSDB_SSO_SECRET="s3cret-value")
+        self.set_cnet("ed", "edcnet")
+        self.assertEqual(self.sso_visit("edcnet")[1].status_code, 403)                              # no secret
+        self.assertEqual(self.sso_visit("edcnet", extra={"X-SSO-Secret": "wrong"})[1].status_code, 403)
+        self.assertEqual(self.sso_visit("edcnet", extra={"X-SSO-Secret": "s3cret-value"})[1].status_code, 302)
+
+    def test_with_sso_only_administrators_may_use_passwords(self):
+        self.sso_env()
+        post = lambda user: self.app.test_client().post("/login", data={"username": user, "password": "pw-" + user})
+        self.assertEqual(post("ad").status_code, 302)                                               # administrator: allowed
+        for user in ("ed", "vw"):
+            r = post(user)
+            self.assertEqual(r.status_code, 403); self.assertIn("Passwords here are only for administrators", r.get_data(as_text=True))
+        c = self.app.test_client(); c.post("/login", data={"username": "ed", "password": "pw-ed"})
+        self.assertEqual(c.get("/students").status_code, 302)                                       # and no session was started
+        self.assertIn("Incorrect username or password", self.app.test_client().post("/login", data={"username": "ed", "password": "x"}).get_data(as_text=True))
+
+    def test_faculty_and_fsr_sign_in_with_sso_by_cnet(self):
+        c, t = self._faculty_world(); self._make_faculty_login(c, t)
+        self.sso_env()
+        f, r = self.sso_visit("nbohr")
+        self.assertEqual(r.headers["Location"], "/my")
+        self.assertEqual(f.get("/my").status_code, 200)
+        self.assertEqual(f.get("/students").status_code, 403)                                       # still the limited faculty role
+
+    def test_a_chair_who_is_faculty_gets_both_sets_of_pages(self):
+        c, t = self._faculty_world()
+        self.sso_env()
+        r = c.post("/users/new", data=dict(username="chairperson", cnet="NBohr", role="chair", full_name="Niels Bohr", email="b@u.edu", password="", csrf_token=t))
+        self.assertEqual(r.status_code, 302, r.get_data(as_text=True)[:400])
+        ch, r = self.sso_visit("nbohr")
+        self.assertEqual(r.headers["Location"], "/students")                                        # a chair lands on the staff pages
+        page = ch.get("/students").get_data(as_text=True)
+        self.assertIn(">My students<", page); self.assertIn(">Signatures<", page)
+        my = ch.get("/my").get_data(as_text=True)
+        self.assertEqual(ch.get("/my").status_code, 200)
+        self.assertIn("Aa", my); self.assertNotIn("NOT-BOHRS", my)                                  # only Bohr's own students
+        self.assertEqual(ch.get("/my/students/1").status_code, 200)
+        self.assertEqual(ch.get("/my/students/5").status_code, 404)                                 # Curie's: not Bohr's
+        self.assertEqual(ch.get("/students/5").status_code, 200)                                    # but the chair sees everyone
+        # a staff account whose CNET is on no faculty record has no such page
+        self.set_cnet("vw", "someoneelse")
+        v, _ = self.sso_visit("someoneelse")
+        self.assertNotIn("My students", v.get("/students").get_data(as_text=True))
+        self.assertEqual(v.get("/my").status_code, 403)
+
+    def test_account_forms_ask_for_the_cnet(self):
+        c, t = self._faculty_world()
+        post = lambda url, **kw: c.post(url, data=dict(csrf_token=t, **kw))
+        form = c.get("/users/new").get_data(as_text=True)
+        self.assertIn('name="cnet"', form); self.assertIn("Temporary password <span", form)         # password needed without SSO
+        r = post("/users/new", username="nopw", role="editor", password="")
+        self.assertIn("This field is required", r.get_data(as_text=True))
+        self.sso_env()
+        self.assertNotIn("Temporary password <span", c.get("/users/new").get_data(as_text=True))   # optional with SSO
+        r = post("/users/new", username="nopw", role="editor", password="")
+        self.assertIn("Enter their CNET, or give a temporary password", r.get_data(as_text=True))
+        self.assertEqual(post("/users/new", username="ssoed", role="editor", cnet=" SSOEd ", password="").status_code, 302)
+        self.assertIn("<td>ssoed</td>\n<td>ssoed</td>", c.get("/users").get_data(as_text=True))      # username, then CNET column
+        conn = physdb.connect(self.app.config["DB_PATH"])
+        row = conn.execute("SELECT cnet, must_change, password_hash FROM users WHERE username = 'ssoed'").fetchone()
+        self.assertEqual((row["cnet"], row["must_change"]), ("ssoed", 0)); self.assertTrue(row["password_hash"])
+        conn.close()
+        self.assertEqual(self.app.test_client().post("/login", data={"username": "ssoed", "password": ""}).status_code, 200)   # no password to guess
+        self.assertEqual(self.sso_visit("ssoed")[1].status_code, 302)                               # and they can sign in with SSO
+        # a CNET belongs to one account
+        r = post("/users/new", username="other", role="viewer", cnet="ssoed", password="")
+        self.assertIn("already has this CNET", r.get_data(as_text=True))
+        # editing: set or change it
+        uid = int(re.search(r"ssoed.*?/users/(\d+)/edit", c.get("/users").get_data(as_text=True), re.S).group(1))
+        self.assertEqual(post(f"/users/{uid}/edit", cnet="newcnet", role="editor", full_name="", email="", password="").status_code, 302)
+        self.assertIn("newcnet", c.get("/users").get_data(as_text=True))
+        # a CNET that already has a faculty login must not also go on a staff account (one person, one sign-in)
+        self._make_faculty_login(c, t)
+        r = post("/users/new", username="dupe", role="viewer", cnet="nbohr", password="")
+        self.assertIn("already has a faculty or FSR login", r.get_data(as_text=True))
+        # ...and a faculty login can't be made for a CNET a staff account already has
+        post("/users/new", username="curiestaff", role="viewer", cnet="mcurie", password="")
+        r = post("/users/new-faculty", faculty_id=2, password="")
+        self.assertIn("already has the CNET mcurie", r.get_data(as_text=True))
+
+    def test_signing_out_with_sso(self):
+        self.sso_env()
+        self.set_cnet("ed", "edcnet")
+        c, _ = self.sso_visit("edcnet")
+        r = c.post("/logout", data={"csrf_token": self.token(c)}, follow_redirects=True)
+        self.assertIn("signed out of this app", r.get_data(as_text=True))
+        self.assertEqual(c.get("/students").status_code, 302)
+        self.sso_env(PHYSDB_SSO_LOGOUT_URL="https://idp.example.edu/logout")
+        c, _ = self.sso_visit("edcnet")
+        r = c.post("/logout", data={"csrf_token": self.token(c)})
+        self.assertEqual(r.headers["Location"], "https://idp.example.edu/logout")
+        self.sso_env(PHYSDB_SSO_LOGOUT_URL="javascript:alert(1)")                                   # only https addresses are used
+        c, _ = self.sso_visit("edcnet")
+        self.assertEqual(c.post("/logout", data={"csrf_token": self.token(c)}).headers["Location"], "/login")
+
+    def test_two_accounts_with_one_cnet_are_refused_by_sso(self):
+        c, t = self._faculty_world(); self._make_faculty_login(c, t)
+        self.sso_env()
+        conn = physdb.connect(self.app.config["DB_PATH"])
+        conn.execute("UPDATE users SET cnet = 'nbohr' WHERE username = 'ed'"); conn.commit(); conn.close()   # bypassing the forms
+        r = self.sso_visit("nbohr")[1]
+        self.assertEqual(r.status_code, 403); self.assertIn("More than one account", r.get_data(as_text=True))
+
     def test_student_columns_sort_both_ways(self):
         from unittest import mock
         c = self.client("ed")

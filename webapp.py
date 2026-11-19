@@ -311,6 +311,19 @@ def create_app(db_path=None):
             conn.close()
 
     # ---- authentication / CSRF -------------------------------------------------
+    def linked_people(user):
+        """(faculty id, FSR id) of the faculty / FSR record this account is. A faculty or FSR login is tied to its
+        record; any other account is linked to the record that has the same CNET, so a chair who is also a faculty
+        member gets both the chair's pages and a page for their own students."""
+        if user["role"] == "faculty":
+            return user["faculty_id"], None
+        if user["role"] == "fsr":
+            return None, user["fsr_id"]
+        if not user["cnet"]:
+            return None, None
+        one = lambda table: (db().execute(f"SELECT id FROM {table} WHERE cnet = ?", (user["cnet"],)).fetchone() or [None])[0]
+        return one("faculty"), one("fsrs")
+
     @app.before_request
     def gate():
         g.user = None
@@ -325,8 +338,11 @@ def create_app(db_path=None):
             db().actor = g.user["username"]                 # who the audit log credits for any change made by this request
         else:
             db().actor = "(not signed in)"
-        if request.endpoint in ("login", "static"):
-            return None
+        g.my_faculty_id = g.my_fsr_id = None
+        if g.user is not None:
+            g.my_faculty_id, g.my_fsr_id = linked_people(g.user)
+        if request.endpoint in ("login", "static") or (request.endpoint == "sso" and g.user is None):
+            return None                   # (someone already signed in as faculty / FSR may not use /sso: default deny)
         if g.user is None:
             return redirect(url_for("login", next=request.full_path.rstrip("?")))
         if request.method == "POST":
@@ -338,7 +354,7 @@ def create_app(db_path=None):
         limited = LIMITED_ENDPOINTS.get(g.user["role"])
         if limited is not None and request.endpoint not in limited:
             abort(403, f"This page isn't available for {g.user['role']} accounts.")    # default deny
-        if g.user["must_change"] and request.endpoint not in ("account", "logout"):
+        if g.user["must_change"] and not session.get("sso") and request.endpoint not in ("account", "logout"):
             return redirect(url_for("account"))
 
     @app.after_request
@@ -381,6 +397,9 @@ def create_app(db_path=None):
                     can_edit=can_edit(g.get("user")), is_admin=bool(g.get("user") and g.user["role"] in ADMIN_ROLES),
                     is_faculty=bool(g.get("user") and g.user["role"] == "faculty"),
                     is_fsr=bool(g.get("user") and g.user["role"] == "fsr"),
+                    my_students_url=(url_for("faculty_home") if g.get("my_faculty_id") else url_for("fsr_home") if g.get("my_fsr_id") else None)
+                    if g.get("user") and g.user["role"] not in LIMITED_ENDPOINTS else None,
+                    sso_on=sso_config()["on"],
                     approval_role=g.user["role"] if g.get("user") and g.user["role"] in APPROVAL_ROLES else None,
                     approvals_waiting=_waiting("pending_approval", APPROVAL_ROLES),
                     signatures_waiting=_waiting("pending_chair", ("chair",)))
@@ -399,6 +418,81 @@ def create_app(db_path=None):
         d.commit()
         return max(waits)
 
+    def sso_config():
+        """Single sign-on settings, read from the environment when needed. Off unless PHYSDB_SSO is set.
+        With SSO the web server in front of this app (Shibboleth or similar) signs the person in through Okta and
+        passes their CNET in a header on requests to /sso; the app trusts that header only from the proxy."""
+        env = os.environ.get
+        return dict(on=env("PHYSDB_SSO", "").strip().lower() in TRUE_WORDS,
+                    header=(env("PHYSDB_SSO_HEADER") or "X-Remote-User").strip(),
+                    proxies={a.strip() for a in (env("PHYSDB_SSO_PROXY_ADDRS") or "127.0.0.1,::1").split(",") if a.strip()},
+                    secret=(env("PHYSDB_SSO_SECRET") or "").strip(),
+                    secret_header=(env("PHYSDB_SSO_SECRET_HEADER") or "X-SSO-Secret").strip(),
+                    domain=(env("PHYSDB_SSO_DOMAIN") or "uchicago.edu").strip().lower(),
+                    logout_url=(env("PHYSDB_SSO_LOGOUT_URL") or "").strip())
+
+    def start_session(row):
+        """Sign `row` (a users row) in: a fresh session, and the sign-in noted in the audit log."""
+        session.clear()
+        session.permanent = True
+        session["user_id"] = row["id"]
+        session["pwf"] = pw_fingerprint(row["password_hash"])
+        session["csrf"] = secrets.token_urlsafe(32)
+
+    def landing(row):
+        target = _safe_path(request.args.get("next"))
+        if row["role"] in HOME_ENDPOINT and not (target or "").startswith(url_for(HOME_ENDPOINT[row["role"]])):
+            target = None                                   # limited logins only ever land on their own page
+        return redirect(target or home_url_for(row["role"]))
+
+    def cnet_from_header(cfg):
+        """The signed-in CNET the trusted proxy passed on, or (None, why not). `name@uchicago.edu` is accepted too."""
+        value = (request.headers.get(cfg["header"]) or "").strip().lower()
+        if not value:
+            return None, "The university sign-in did not tell this app who you are."
+        if "@" in value:
+            value, _, domain = value.partition("@")
+            if domain != cfg["domain"]:
+                return None, "That sign-in is not from the expected university domain."
+        if not re.fullmatch(physdb.CNET_PATTERN, value):
+            return None, "The university sign-in gave an identity this app can't use."
+        return value, None
+
+    @app.route("/sso")
+    def sso():
+        """Where the web server in front of this app sends a person once Okta has signed them in. Anything that is
+        not from the trusted proxy is refused, since this page believes the identity header it carries."""
+        cfg = sso_config()
+        if not cfg["on"]:
+            abort(404)
+        peer = request.environ.get("werkzeug.proxy_fix.orig", {}).get("REMOTE_ADDR") or request.remote_addr
+        problem = None
+        if peer not in cfg["proxies"] or (cfg["secret"] and not hmac.compare_digest(
+                request.headers.get(cfg["secret_header"], ""), cfg["secret"])):
+            audit.event(db(), "(not signed in)", f"SSO sign-in refused: the request did not come from the trusted proxy ({peer})")
+            db().commit()
+            abort(403, "Single sign-on is only available through the university's sign-in page.")
+        cnet, problem = cnet_from_header(cfg)
+        if cnet is None:
+            flash(problem, "error")
+            return redirect(url_for("login"))
+        rows = db().execute("""SELECT * FROM users WHERE (role IN ('faculty', 'fsr') AND username = ?)
+                                  OR (role NOT IN ('faculty', 'fsr') AND cnet = ?)""", (cnet, cnet)).fetchall()
+        if len(rows) != 1:
+            audit.event(db(), "(not signed in)", f"SSO sign-in for '{cnet}' refused: " +
+                        ("no account has this CNET" if not rows else "more than one account has this CNET"))
+            db().commit()
+            abort(403, f"You are signed in to the university as {cnet}, but this database has no account for that CNET. "
+                       "Ask an administrator to add one." if not rows else
+                       f"More than one account here has the CNET {cnet}. Ask an administrator to fix this.")
+        row = rows[0]
+        db().actor = row["username"]
+        db().execute("DELETE FROM login_failures WHERE username = ?", (row["username"].lower(),))
+        audit.event(db(), row["username"], "Signed in (SSO)"); db().commit()
+        start_session(row)
+        session["sso"] = True                 # their password is the university's, so no "choose a new password" step
+        return landing(row)
+
     @app.route("/login", methods=["GET", "POST"])
     def login():
         if request.method == "POST":
@@ -408,23 +502,19 @@ def create_app(db_path=None):
             if wait > 0:                                    # too many recent failures: don't even look at the password
                 minutes = max(1, -(-int(wait) // 60))
                 flash(f"Too many failed sign-in attempts. Please wait {minutes} minute{'s' if minutes != 1 else ''} and try again.", "error")
-                return render_template("login.html"), 429
+                return render_template("login.html", sso=sso_config()["on"]), 429
             row = db().execute("SELECT * FROM users WHERE username = ?", (typed,)).fetchone()
             ok = check_password_hash(row["password_hash"] if row else _DUMMY_HASH,
                                      request.form.get("password", ""))
+            if row and ok and sso_config()["on"] and row["role"] not in ADMIN_ROLES:
+                flash("Please sign in with the university sign-in (SSO) button. Passwords here are only for administrators.", "error")
+                return render_template("login.html", sso=True), 403
             if row and ok:
                 db().actor = row["username"]
                 db().execute("DELETE FROM login_failures WHERE username = ?", (key,))
                 audit.event(db(), row["username"], "Signed in"); db().commit()
-                session.clear()
-                session.permanent = True
-                session["user_id"] = row["id"]
-                session["pwf"] = pw_fingerprint(row["password_hash"])
-                session["csrf"] = secrets.token_urlsafe(32)
-                target = _safe_path(request.args.get("next"))
-                if row["role"] in HOME_ENDPOINT and not (target or "").startswith(url_for(HOME_ENDPOINT[row["role"]])):
-                    target = None                                   # limited logins only ever land on their own page
-                return redirect(target or home_url_for(row["role"]))
+                start_session(row)
+                return landing(row)
             db().execute("INSERT INTO login_failures (at, username, ip) VALUES (?, ?, ?)", (time.time(), key, address))
             recent = db().execute("SELECT count(*) FROM login_failures WHERE username = ? AND at > ?",
                                   (key, time.time() - LOGIN_WINDOW)).fetchone()[0]
@@ -432,11 +522,17 @@ def create_app(db_path=None):
                 audit.event(db(), "(not signed in)", f"Sign-in for '{key}' locked after {recent} failed attempts from {address}")
             db().commit()
             flash("Incorrect username or password.", "error")
-        return render_template("login.html")
+        return render_template("login.html", sso=sso_config()["on"])
 
     @app.post("/logout")
     def logout():
         session.clear()
+        cfg = sso_config()
+        if cfg["on"] and cfg["logout_url"].startswith("https://"):       # also end the university sign-in, if IT gave a URL
+            return redirect(cfg["logout_url"])
+        if cfg["on"]:
+            flash("You have signed out of this app. You may still be signed in to the university: close the browser "
+                  "if this is a shared computer.", "ok")
         return redirect(url_for("login"))
 
     def home_url_for(role):
@@ -503,6 +599,37 @@ def create_app(db_path=None):
         return F("email", "Email", "email", help="Where approval notices are sent. Required for an Approver or Chair. "
                                                  "(Faculty and FSR logins use the email on their own record.)")
 
+    def cnet_field():
+        return F("cnet", "CNET", "cnet",
+                 help="Who they are when signing in with the university's single sign-on. If this person is also in the "
+                      "Faculty or FSR list (with the same CNET), they automatically get a My students page too.")
+
+    def password_field(required_text, sso_note):
+        """The password box. With single sign-on it may be left blank for someone who will only use SSO."""
+        sso = sso_config()["on"]
+        return F("password", required_text, "password", not sso,
+                 help=f"At least {MIN_PASSWORD} characters. " + (sso_note if sso else "The person must choose their own at first login."))
+
+    def cnet_problem(cnet, uid=None):
+        """Why this CNET can't be given to the staff account `uid` (or a new one), or None."""
+        if not cnet:
+            return None
+        login = db().execute("SELECT username FROM users WHERE role IN ('faculty', 'fsr') AND username = ?", (cnet,)).fetchone()
+        if login:
+            return ("This CNET already has a faculty or FSR login. Delete that login first: the person's faculty or FSR "
+                    "page is then linked to this account automatically.")
+        other = db().execute("SELECT username FROM users WHERE cnet = ? AND id IS NOT ?", (cnet, uid)).fetchone()
+        if other:
+            return f"The account '{other['username']}' already has this CNET."
+        return None
+
+    def sso_only_password(values):
+        """(hash, must_change) for a new account: the typed temporary password, or, if it was left blank for someone who
+        signs in with SSO, an unguessable one that is never shown."""
+        if values.get("password"):
+            return generate_password_hash(values["password"]), 1
+        return generate_password_hash(secrets.token_urlsafe(32)), 0
+
     def needs_full_name(values, errors):
         if values.get("role") in APPROVAL_ROLES:
             if not values.get("full_name"):
@@ -546,18 +673,23 @@ def create_app(db_path=None):
     @app.route("/users/new", methods=["GET", "POST"])
     def user_new():
         require_admin()
-        fields = user_fields(True) + [role_field(), full_name_field(), email_field(),
-                 F("password", "Temporary password", "password", True,
-                   help=f"At least {MIN_PASSWORD} characters. The person must choose their own at first login.")]
+        fields = user_fields(True) + [cnet_field(), role_field(), full_name_field(), email_field(),
+                 password_field("Temporary password", "Leave blank for someone who will only sign in with SSO (their CNET is then needed).")]
         errors = {}
         if request.method == "POST":
             values, errors = parse_form(fields, request.form)
             needs_full_name(values, errors)
+            if "cnet" not in errors:
+                if cnet_problem(values["cnet"]):
+                    errors["cnet"] = cnet_problem(values["cnet"])
+                elif not values.get("password") and not values.get("cnet") and "password" not in errors:
+                    errors["cnet"] = "Enter their CNET, or give a temporary password."
             if not errors:
                 try:
-                    db().execute("INSERT INTO users (username, password_hash, role, must_change, full_name, email) "
-                                 "VALUES (?,?,?,1,?,?)", (values["username"], generate_password_hash(values["password"]),
-                                                          values["role"], values["full_name"], values["email"]))
+                    pw_hash, must_change = sso_only_password(values)
+                    db().execute("INSERT INTO users (username, password_hash, role, must_change, full_name, email, cnet) "
+                                 "VALUES (?,?,?,?,?,?,?)", (values["username"], pw_hash, values["role"], must_change,
+                                                           values["full_name"], values["email"], values["cnet"]))
                     db().commit()
                     flash(f"Account '{values['username']}' created.", "ok")
                     return redirect(url_for("users"))
@@ -581,8 +713,7 @@ def create_app(db_path=None):
         fields = [F("faculty_id", "Faculty member", "select", True,
                     [(r["id"], f"{r['last_name']}, {r['first_name']} ({r['cnet']})") for r in candidates],
                     placeholder=True, help="Only faculty with a CNET and no account yet are listed."),
-                  F("password", "Temporary password", "password", True,
-                    help=f"At least {MIN_PASSWORD} characters. They must choose their own at first login.")]
+                  password_field("Temporary password", "Leave blank for someone who will only sign in with SSO.")]
         intro = "Their username will be their CNET."
         if no_cnet:
             intro += (" Not listed because they have no CNET yet: "
@@ -592,10 +723,15 @@ def create_app(db_path=None):
             values, errors = parse_form(fields, request.form)
             if not errors:
                 cnet = next(r["cnet"] for r in candidates if r["id"] == values["faculty_id"])
+                staff = db().execute("SELECT username FROM users WHERE cnet = ?", (cnet,)).fetchone()
+                if staff:
+                    errors["faculty_id"] = (f"The account '{staff['username']}' already has the CNET {cnet}, and it gets "
+                                       "this person's page automatically. No separate login is needed.")
+            if not errors:
                 try:
+                    pw_hash, must_change = sso_only_password(values)
                     db().execute("INSERT INTO users (username, password_hash, role, must_change, faculty_id) "
-                                 "VALUES (?,?,?,1,?)", (cnet, generate_password_hash(values["password"]),
-                                                        "faculty", values["faculty_id"]))
+                                 "VALUES (?,?,?,?,?)", (cnet, pw_hash, "faculty", must_change, values["faculty_id"]))
                     db().commit()
                     flash(f"Faculty account '{cnet}' created.", "ok")
                     return redirect(url_for("users"))
@@ -619,8 +755,7 @@ def create_app(db_path=None):
         fields = [F("fsr_id", "FSR", "select", True,
                     [(r["id"], f"{r['last_name']}, {r['first_name']} ({r['cnet']})") for r in candidates],
                     placeholder=True, help="Only FSRs with a CNET and no account yet are listed."),
-                  F("password", "Temporary password", "password", True,
-                    help=f"At least {MIN_PASSWORD} characters. They must choose their own at first login.")]
+                  password_field("Temporary password", "Leave blank for someone who will only sign in with SSO.")]
         intro = "Their username will be their CNET."
         if no_cnet:
             intro += (" Not listed because they have no CNET yet: "
@@ -630,10 +765,15 @@ def create_app(db_path=None):
             values, errors = parse_form(fields, request.form)
             if not errors:
                 cnet = next(r["cnet"] for r in candidates if r["id"] == values["fsr_id"])
+                staff = db().execute("SELECT username FROM users WHERE cnet = ?", (cnet,)).fetchone()
+                if staff:
+                    errors["fsr_id"] = (f"The account '{staff['username']}' already has the CNET {cnet}, and it gets "
+                                       "this person's page automatically. No separate login is needed.")
+            if not errors:
                 try:
+                    pw_hash, must_change = sso_only_password(values)
                     db().execute("INSERT INTO users (username, password_hash, role, must_change, fsr_id) "
-                                 "VALUES (?,?,?,1,?)", (cnet, generate_password_hash(values["password"]),
-                                                        "fsr", values["fsr_id"]))
+                                 "VALUES (?,?,?,?,?)", (cnet, pw_hash, "fsr", must_change, values["fsr_id"]))
                     db().commit()
                     flash(f"FSR account '{cnet}' created.", "ok")
                     return redirect(url_for("users"))
@@ -650,7 +790,7 @@ def create_app(db_path=None):
         u = get_or_404("users", uid)
         if u["id"] == g.user["id"]:
             return redirect(url_for("account"))   # own password/role: use the normal page
-        fields = [role_field(), full_name_field(), email_field(),
+        fields = [cnet_field(), role_field(), full_name_field(), email_field(),
                   F("password", "New temporary password", "password", False,
                     help="Leave blank to keep the current password. Setting one signs the person out "
                          "everywhere and makes them choose a new password at next login.")]
@@ -662,10 +802,12 @@ def create_app(db_path=None):
             values, errors = parse_form(fields, request.form)
             if "role" in values:
                 needs_full_name(values, errors)
+                if "cnet" not in errors and cnet_problem(values["cnet"], uid):
+                    errors["cnet"] = cnet_problem(values["cnet"], uid)
             if not errors:
                 if "role" in values:
-                    db().execute("UPDATE users SET role = ?, full_name = ?, email = ? WHERE id = ?",
-                                 (values["role"], values["full_name"], values["email"], uid))
+                    db().execute("UPDATE users SET role = ?, full_name = ?, email = ?, cnet = ? WHERE id = ?",
+                                 (values["role"], values["full_name"], values["email"], values["cnet"], uid))
                     if values["role"] != "chair":                       # a signature image is only kept for a chair
                         db().execute("DELETE FROM signatures WHERE user_id = ?", (uid,))
                 if values.get("password"):
@@ -749,7 +891,7 @@ def create_app(db_path=None):
 
     # ---- pages for faculty logins ----------------------------------------------
     def require_faculty():
-        if g.user["role"] != "faculty":
+        if g.my_faculty_id is None:
             abort(403, "This page is for faculty accounts.")
 
     def term_stepper(endpoint, **url_args):
@@ -819,14 +961,14 @@ def create_app(db_path=None):
     def faculty_home():
         """A faculty member's own page: their advisees (with funding for a term) and their committee students."""
         require_faculty()
-        fac = get_or_404("faculty", g.user["faculty_id"])
+        fac = get_or_404("faculty", g.my_faculty_id)
         return render_template("faculty_home.html", fac=fac, **faculty_overview(fac["id"], "faculty_home"))
 
     @app.route("/my/students/<int:sid>")
     def faculty_student(sid):
         """Read-only detail for one of the signed-in faculty member's advisees (404 for anyone else's student)."""
         require_faculty()
-        fid = g.user["faculty_id"]
+        fid = g.my_faculty_id
         if not physdb.is_advisee(db(), fid, sid):
             abort(404)
         s = next(r for r in physdb.faculty_advisees(db(), fid) if r["id"] == sid)        # safe columns only
@@ -850,7 +992,7 @@ def create_app(db_path=None):
         """A signed form of one of the signed-in faculty member's advisees, with the University ID left off."""
         require_faculty()
         row = db().execute("SELECT student_id, pdf_faculty FROM forms WHERE id = ? AND status = 'complete'", (fid,)).fetchone()
-        if row is None or row["pdf_faculty"] is None or not physdb.is_advisee(db(), g.user["faculty_id"], row["student_id"]):
+        if row is None or row["pdf_faculty"] is None or not physdb.is_advisee(db(), g.my_faculty_id, row["student_id"]):
             abort(404)
         last = db().execute("SELECT last_name FROM students WHERE id = ?", (row["student_id"],)).fetchone()["last_name"]
         name = re.sub(r"[^A-Za-z0-9_-]+", "_", last) or "student"
@@ -883,9 +1025,9 @@ def create_app(db_path=None):
     @app.route("/fsr")
     def fsr_home():
         """An FSR's own page: the students of the faculty they work with."""
-        if g.user["role"] != "fsr":
+        if g.my_fsr_id is None:
             abort(403, "This page is for FSR accounts.")
-        fsr = get_or_404("fsrs", g.user["fsr_id"])
+        fsr = get_or_404("fsrs", g.my_fsr_id)
         return render_template("fsr_home.html", fsr=fsr, faculty=fsr_faculty(fsr["id"]),
                                **fsr_overview(fsr["id"], "fsr_home"))
 

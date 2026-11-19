@@ -44,6 +44,21 @@ class PhysDBTests(unittest.TestCase):
         conn.execute("UPDATE funding SET course_code = 'PHYS 13100'"); conn.commit()
         self.assertIn("course_code", conn.execute("SELECT new_values FROM audit_log WHERE action = 'update' ORDER BY id DESC").fetchone()[0])
 
+    def test_an_older_database_gets_the_users_cnet_column_and_it_is_unique(self):
+        import os, tempfile
+        path = os.path.join(tempfile.mkdtemp(), "old.db")
+        conn = physdb.connect(path)
+        conn.execute("INSERT INTO users (username, password_hash, role) VALUES ('a', 'x', 'editor')")
+        conn.commit(); audit.drop_triggers(conn)
+        conn.execute("DROP INDEX idx_users_cnet"); conn.execute("ALTER TABLE users DROP COLUMN cnet"); conn.commit(); conn.close()
+        conn = physdb.connect(path)
+        self.assertIn("cnet", {r[1] for r in conn.execute("PRAGMA table_info(users)")})
+        self.assertIsNone(conn.execute("SELECT cnet FROM users").fetchone()[0])                # the account is kept
+        conn.execute("UPDATE users SET cnet = 'abc'"); conn.execute("INSERT INTO users (username, password_hash) VALUES ('b', 'x')")
+        conn.execute("INSERT INTO users (username, password_hash, cnet) VALUES ('c', 'x', NULL)")   # several without one are fine
+        with self.assertRaises(sqlite3.IntegrityError):
+            conn.execute("UPDATE users SET cnet = 'abc' WHERE username = 'b'")
+
     def test_lookup_by_id_email_university_id(self):
         for key in (self.sid, "ada@uni.edu", "U1001"):
             self.assertEqual(physdb._find(self.conn, "students", key)["id"], self.sid)

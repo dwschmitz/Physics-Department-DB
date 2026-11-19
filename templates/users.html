@@ -2,8 +2,9 @@
 <h1>Accounts <a class="btn small" href="{{ url_for('user_new') }}">+ Add account</a>
   <a class="btn small" href="{{ url_for('user_new_faculty') }}">+ Add faculty account</a>
   <a class="btn small" href="{{ url_for('user_new_fsr') }}">+ Add FSR account</a></h1>
-<table><tr>{{ sort_th("Username", "username", sort, sdir) }}{{ sort_th("Role", "role", sort, sdir) }}<th>Email</th>{{ sort_th("Status", "status", sort, sdir) }}<th></th></tr>
+<table><tr>{{ sort_th("Username", "username", sort, sdir) }}<th>CNET</th>{{ sort_th("Role", "role", sort, sdir) }}<th>Email</th>{{ sort_th("Status", "status", sort, sdir) }}<th></th></tr>
 {% for r in rows %}<tr><td>{{ r.username }}{% if r.id == user.id %} <span class="muted">(you)</span>{% endif %}</td>
+<td>{{ r.username if r.role in ('faculty', 'fsr') else (r.cnet or '') }}</td>
 <td>{{ r.role|label }}{% if r.role in ('faculty', 'fsr') %} <span class="muted">&mdash; {{ r.f_first }} {{ r.f_last }}</span>{% elif r.full_name %} <span class="muted">&mdash; {{ r.full_name }}</span>{% endif %}</td>
 <td>{{ r.shown_email or '' }}</td>
 <td>{% if r.must_change %}<span class="badge on_leave">Must choose new password</span>{% else %}<span class="badge active">OK</span>{% endif %}</td>
