@@ -3,5 +3,5 @@
 <p class="muted">{{ fsr.first_name }} {{ fsr.last_name }}{% if fsr.cnet %} ({{ fsr.cnet }}){% endif %}
   &middot; faculty: {% for f in faculty %}{{ f.last_name }}{{ ', ' if not loop.last }}{% else %}none yet{% endfor %}</p>
 {% set staff_view = False %}{% include "_fsr_overview.html" %}
-<p class="muted">This page is read-only. If something looks wrong, contact Putri Kusumo (<a href="mailto:putrikusumo@uchicago.edu">putrikusumo@uchicago.edu</a>) in the department office.</p>
+<p class="muted">This page is read-only. If something looks wrong, contact {% if contact_email %}{{ contact_name or "the department office" }} (<a href="mailto:{{ contact_email }}">{{ contact_email }}</a>){% else %}the department office{% endif %}.</p>
 {% endblock %}

@@ -400,6 +400,8 @@ def create_app(db_path=None):
                     my_students_url=(url_for("faculty_home") if g.get("my_faculty_id") else url_for("fsr_home") if g.get("my_fsr_id") else None)
                     if g.get("user") and g.user["role"] not in LIMITED_ENDPOINTS else None,
                     sso_on=sso_config()["on"],
+                    contact_name=(os.environ.get("PHYSDB_CONTACT_NAME") or "").strip(),
+                    contact_email=(os.environ.get("PHYSDB_CONTACT_EMAIL") or "").strip(),
                     approval_role=g.user["role"] if g.get("user") and g.user["role"] in APPROVAL_ROLES else None,
                     approvals_waiting=_waiting("pending_approval", APPROVAL_ROLES),
                     signatures_waiting=_waiting("pending_chair", ("chair",)))

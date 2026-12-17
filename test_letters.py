@@ -9,7 +9,8 @@ from unittest import mock
 import letters
 import physdb
 
-ENV = {}
+ENV = {"PHYSDB_LETTER_REPLY_EMAIL": "putrikusumo@uchicago.edu", "PHYSDB_LETTER_INSTRUCTOR": "Stuart Gazes",
+       "PHYSDB_LETTER_INSTRUCTOR_EMAIL": "gazes@uchicago.edu"}         # what the server's settings file would hold
 TODAY = datetime.date(2026, 11, 5)
 
 
@@ -34,6 +35,16 @@ class LetterTests(unittest.TestCase):
         s = self.conn.execute("SELECT * FROM students").fetchone()
         f = self.conn.execute("SELECT * FROM funding ORDER BY id DESC").fetchone()
         return letters.make_letter(self.conn, s, f, TODAY, env)
+
+    def test_letters_refuse_to_guess_settings_that_are_not_in_the_settings_file(self):
+        with self.assertRaises(letters.LetterError) as c:
+            self.make({})
+        self.assertIn("PHYSDB_LETTER_REPLY_EMAIL", str(c.exception))
+        self.conn.execute("UPDATE funding SET kind = 'TA', course_code = 'PHYS 12100'")
+        self.conn.commit()
+        with self.assertRaises(letters.LetterError) as c:
+            self.make({"PHYSDB_LETTER_REPLY_EMAIL": "x@u.edu"})
+        self.assertIn("PHYSDB_LETTER_INSTRUCTOR", str(c.exception))
 
     def test_every_field_is_filled_from_the_records_and_the_calendar(self):
         data, name = self.make()
@@ -75,7 +86,7 @@ class LetterTests(unittest.TestCase):
         self.assertNotIn("Meitner", text)                  # her "to" date has passed
 
     def test_what_is_missing_is_explained(self):
-        text, _ = text_of(self.make({"PHYSDB_LETTER_REPLY_EMAIL": "other@u.edu", "PHYSDB_LETTER_DEPARTMENT": "Physics Dept", "PHYSDB_LETTER_SIGNATURE": "Dept. Sig"})[0])
+        text, _ = text_of(self.make({**ENV, "PHYSDB_LETTER_REPLY_EMAIL": "other@u.edu", "PHYSDB_LETTER_DEPARTMENT": "Physics Dept", "PHYSDB_LETTER_SIGNATURE": "Dept. Sig"})[0])
         self.assertIn("returning via email to other@u.edu.", text)         # settings can be overridden
         self.assertIn("Employment unit: Physics Dept.", text); self.assertIn("Sincerely,Dept. Sig", text)   # the two are separate
         self.conn.execute("INSERT INTO funding (student_id, kind, term_year, term_season) VALUES (?, 'RA', 2027, 'Winter')", (self.sid,))
@@ -108,7 +119,7 @@ class LetterTests(unittest.TestCase):
                      "returning via email to putrikusumo@uchicago.edu.", "Sincerely,Department of Physics"):
             self.assertIn(want, text)
         self.assertNotIn("«", xml); self.assertNotIn("Bohr", text)           # the instructor, not the advisor
-        text, _ = text_of(self.make({"PHYSDB_LETTER_ENROLLMENT_LIMIT": "35", "PHYSDB_LETTER_INSTRUCTOR": "A. Teacher"})[0])
+        text, _ = text_of(self.make({**ENV, "PHYSDB_LETTER_ENROLLMENT_LIMIT": "35", "PHYSDB_LETTER_INSTRUCTOR": "A. Teacher"})[0])
         self.assertIn("course or section: 35", text); self.assertIn("is A. Teacher.", text)
 
     def test_a_ta_letter_needs_the_course_code_but_not_an_advisor(self):

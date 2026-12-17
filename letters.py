@@ -39,9 +39,9 @@ def settings(environ=None):
     get = lambda name, default="": (env.get(name) or default).strip()
     return dict(department=get("PHYSDB_LETTER_DEPARTMENT", "Physics"),
                 signature=get("PHYSDB_LETTER_SIGNATURE", "Department of Physics"),
-                reply_email=get("PHYSDB_LETTER_REPLY_EMAIL", "putrikusumo@uchicago.edu"),
-                instructor=get("PHYSDB_LETTER_INSTRUCTOR", "Stuart Gazes"),
-                instructor_email=get("PHYSDB_LETTER_INSTRUCTOR_EMAIL", "gazes@uchicago.edu"),
+                reply_email=get("PHYSDB_LETTER_REPLY_EMAIL"),
+                instructor=get("PHYSDB_LETTER_INSTRUCTOR"),
+                instructor_email=get("PHYSDB_LETTER_INSTRUCTOR_EMAIL"),
                 enrollment_limit=get("PHYSDB_LETTER_ENROLLMENT_LIMIT", "100"))
 
 
@@ -64,6 +64,9 @@ def values_for(conn, student, funding, today=None, environ=None):
     if dates is None:
         raise LetterError(f"{funding['term_season']} {funding['term_year']} is not in the term calendar yet. "
                           "An administrator can add its dates on the Terms page.")
+    if not cfg["reply_email"]:
+        raise LetterError("The address signed letters are returned to is not set. An administrator needs to set "
+                          "PHYSDB_LETTER_REPLY_EMAIL in the server's settings file.")
     today = today or datetime.date.today()
     start = datetime.date.fromisoformat(dates[0])
     end = datetime.date.fromisoformat(dates[1])
@@ -83,6 +86,9 @@ def values_for(conn, student, funding, today=None, environ=None):
         course = (funding["course_code"] or "").strip()
         if not course:
             raise LetterError("This TA entry has no course code. Edit the funding entry and fill it in.")
+        if not (cfg["instructor"] and cfg["instructor_email"]):
+            raise LetterError("The instructor of record is not set. An administrator needs to set PHYSDB_LETTER_INSTRUCTOR "
+                              "and PHYSDB_LETTER_INSTRUCTOR_EMAIL in the server's settings file.")
         values.update({"INSTRUCTOR_OF_RECORD": cfg["instructor"], "INSTRUCTOR_EMAIL": cfg["instructor_email"],
                        "COURSE_CODE": course, "ENROLLMENT_LIMIT": cfg["enrollment_limit"]})
     else:

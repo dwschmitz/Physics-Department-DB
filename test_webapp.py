@@ -1,6 +1,7 @@
 import os
 import re
 import unittest
+from unittest import mock
 
 from werkzeug.security import generate_password_hash
 
@@ -20,9 +21,12 @@ class WebTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         path = os.path.join(self.tmp, "t.db")
         os.environ["PHYSDB_SECRET"] = "test"
+        env = mock.patch.dict(os.environ, {"PHYSDB_LETTER_REPLY_EMAIL": "putrikusumo@uchicago.edu",
+                                           "PHYSDB_LETTER_INSTRUCTOR": "Stuart Gazes",
+                                           "PHYSDB_LETTER_INSTRUCTOR_EMAIL": "gazes@uchicago.edu"})
+        env.start(); self.addCleanup(env.stop)
         # CSRF tokens are random URL-safe text, and a page can contain two-letter strings by chance. Tests that check
         # "this short name is NOT on the page" would then fail about 1 run in 100, so tokens are constant in tests.
-        from unittest import mock
         patcher = mock.patch.object(webapp.secrets, "token_urlsafe", lambda nbytes=32: "x" * 43)
         patcher.start(); self.addCleanup(patcher.stop)
         self.app = webapp.create_app(path)
@@ -2822,6 +2826,10 @@ class WebTests(unittest.TestCase):
         self.assertEqual(post(ad, "/terms/1/delete").status_code, 302)
         self.assertNotIn("<td>Autumn 2026</td>", ad.get("/terms").get_data(as_text=True))
         self.assertEqual(ad.get("/terms/99/edit").status_code, 404)
+
+    def test_contact_person_on_the_my_students_page_comes_from_the_settings(self):
+        src = open("templates/faculty_home.html").read() + open("templates/fsr_home.html").read()
+        self.assertNotIn("@uchicago.edu", src); self.assertNotIn("Putri", src)
 
     def test_ra_letter_download(self):
         import zipfile, io
