@@ -1962,12 +1962,13 @@ def main():
     r.add_argument("--no-browser", action="store_true", help="don't open a browser window")
     u = sub.add_parser("create-user", help="add a login, or reset an existing one's password/role")
     u.add_argument("username"); u.add_argument("--role", choices=ACCOUNT_ROLES, default="viewer")
+    u.add_argument("--cnet", help="their CNET, for signing in with single sign-on")
     sub.add_parser("ensure-admin", help="if there are no logins yet, prompt to create the first administrator")
     args = p.parse_args()
     if args.cmd == "run":
         serve(args.host, args.port, not args.no_browser)
     elif args.cmd == "create-user":
-        save_user(args.username, args.role)
+        save_user(args.username, args.role, args.cnet)
     else:
         if physdb.connect().execute("SELECT count(*) FROM users").fetchone()[0] == 0:
             print("No accounts exist yet. Let's create the first administrator.")
@@ -1975,7 +1976,10 @@ def main():
             save_user(name, "admin")
 
 
-def save_user(username, role):
+def save_user(username, role, cnet=None):
+    cnet = (cnet or "").strip().lower() or None
+    if cnet and not re.fullmatch(physdb.CNET_PATTERN, cnet):
+        raise SystemExit("A CNET is 2-40 letters, digits, or . _ -")
     pw = getpass.getpass("Password: ")
     if len(pw) < MIN_PASSWORD or pw != getpass.getpass("Repeat password: "):
         raise SystemExit(f"Passwords must match and be at least {MIN_PASSWORD} characters.")
@@ -1983,9 +1987,14 @@ def save_user(username, role):
     existing = conn.execute("SELECT role FROM users WHERE username = ?", (username,)).fetchone()
     if existing and existing["role"] == "faculty":
         raise SystemExit(f"'{username}' is a faculty login. Manage it on the Accounts page of the web interface.")
-    conn.execute("""INSERT INTO users (username, password_hash, role) VALUES (?,?,?)
+    clash = conn.execute("SELECT username FROM users WHERE cnet = ? AND username != ?", (cnet, username)).fetchone() if cnet else None
+    clash = clash or (conn.execute("SELECT username FROM users WHERE role IN ('faculty', 'fsr') AND username = ?", (cnet,)).fetchone() if cnet else None)
+    if clash:
+        raise SystemExit(f"The account '{clash['username']}' already has the CNET {cnet}.")
+    conn.execute("""INSERT INTO users (username, password_hash, role, cnet) VALUES (?,?,?,?)
                     ON CONFLICT(username) DO UPDATE SET password_hash=excluded.password_hash,
-                    role=excluded.role, must_change=0""", (username, generate_password_hash(pw), role))
+                    role=excluded.role, must_change=0, cnet=COALESCE(excluded.cnet, users.cnet)""",
+                 (username, generate_password_hash(pw), role, cnet))
     conn.commit()
     print(f"User '{username}' saved as {role}.")
 

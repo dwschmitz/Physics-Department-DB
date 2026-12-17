@@ -224,6 +224,13 @@ person's password and role (for example, to regain admin access if no admin can 
   reverse proxy. Passwords travel in plain text over plain HTTP, so don't expose it without HTTPS.
 - Set `PHYSDB_SECRET` (or protect the generated `.secret_key` file) so sessions can't be forged.
 
+## Deploying on a server
+
+The `deploy/` folder has everything for a production install: `SETUP_FOR_IT.md` (step-by-step guide),
+`physgraddb.service` (systemd, runs gunicorn), `apache-physgraddb.conf` (reverse proxy + Shibboleth on `/sso`),
+`physgraddb.env.example`, `backup.sh` and `requirements-server.txt`. The first administrator is created with
+`python webapp.py create-user NAME --role admin --cnet CNET`.
+
 ## Data model (`schema.sql`)
 `students`, `faculty` (each with an optional FSR), `fsrs`, `course_credits`, `forms` (the candidacy forms and their approval history, with the PDF), `advising` (advisor/committee history with dates), `milestones`
 (qualifier, candidacy, committee formed, proposal, defense; the student's page shows the clock on each milestone's date), `funding` (TA/RA/fellowship/supplement by term, with a POETAF/COA account number).

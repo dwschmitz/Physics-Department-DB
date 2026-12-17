@@ -2704,6 +2704,22 @@ class WebTests(unittest.TestCase):
         conn = physdb.connect(self.app.config["DB_PATH"])
         self.assertEqual(conn.execute("SELECT role FROM users WHERE username = 'nbohr'").fetchone()[0], "faculty"); conn.close()
 
+    def test_create_user_command_can_set_the_cnet(self):
+        from unittest import mock
+        c, t = self._faculty_world(); self._make_faculty_login(c, t)
+        run = lambda *args: mock.patch.object(physdb, "connect", lambda *a, **k: self._conn_for_cli())
+        with mock.patch("getpass.getpass", return_value="a-long-password-1"), run():
+            webapp.save_user("boss", "admin", " BossCnet ")
+            with self.assertRaisesRegex(SystemExit, "already has the CNET"):
+                webapp.save_user("other", "viewer", "bosscnet")                 # one CNET, one account
+            with self.assertRaisesRegex(SystemExit, "already has the CNET"):
+                webapp.save_user("other", "viewer", "nbohr")                    # nor a faculty login's
+            with self.assertRaisesRegex(SystemExit, "2-40 letters"):
+                webapp.save_user("other", "viewer", "bad cnet")
+            webapp.save_user("boss", "admin")                                   # resetting the password keeps the CNET
+        conn = physdb.connect(self.app.config["DB_PATH"])
+        self.assertEqual(conn.execute("SELECT cnet FROM users WHERE username = 'boss'").fetchone()[0], "bosscnet"); conn.close()
+
     def _conn_for_cli(self):
         import sqlite3 as _s
         conn = _s.connect(self.app.config["DB_PATH"]); conn.row_factory = _s.Row; conn.execute("PRAGMA foreign_keys = ON")

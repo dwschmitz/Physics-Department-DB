@@ -1,0 +1,30 @@
+# systemd service for the Physics Grad DB application.
+# Install as /etc/systemd/system/physgraddb.service, then:  systemctl daemon-reload && systemctl enable --now physgraddb
+#
+# One worker with a few threads: the database is a single SQLite file, so one process writing at a time is
+# simplest and plenty for a handful of simultaneous users. It listens only on this machine (127.0.0.1); Apache
+# forwards requests to it.
+[Unit]
+Description=Physics Grad DB (graduate student database)
+After=network.target
+
+[Service]
+User=physgraddb
+Group=physgraddb
+WorkingDirectory=/srv/physgraddb/app
+EnvironmentFile=/srv/physgraddb/physgraddb.env
+ExecStart=/srv/physgraddb/venv/bin/gunicorn --workers 1 --threads 4 --bind 127.0.0.1:8123 \
+          --timeout 120 --access-logfile - 'webapp:create_app()'
+Restart=on-failure
+RestartSec=5
+
+# The program may write only to its data folder (and a private /tmp, which LibreOffice uses for letter PDFs).
+Environment=HOME=/tmp
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/physgraddb/data
+
+[Install]
+WantedBy=multi-user.target
