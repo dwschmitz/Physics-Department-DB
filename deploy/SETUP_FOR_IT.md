@@ -24,7 +24,7 @@ sudo -u physgraddb python3 -m venv /srv/physgraddb/venv
 sudo -u physgraddb /srv/physgraddb/venv/bin/pip install -r /srv/physgraddb/app/deploy/requirements-server.txt
 ```
 
-(The repository is private, so the clone needs access: a deploy key or a copy of the files is fine.)
+(The repository is public, so the clone needs no credentials. It contains only code and fake sample data; the real database, settings and secret key stay on the server and are never committed.)
 
 ## 2. Settings
 
